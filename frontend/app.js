@@ -534,7 +534,26 @@ function renderScanReport(report) {
     `${report.packages_scanned.toLocaleString()} packages scanned`;
 
   // Render extended hardware security indicators
-
+  const secEl = document.getElementById("reportSecurityPills");
+  if (secEl) {
+    const pills = [];
+    if (dev.selinux) {
+      const cls = dev.selinux.toLowerCase() === "enforcing" ? "safe" : "alert";
+      pills.push(`<span class="sec-pill ${cls}">SELinux: ${escHtml(dev.selinux)}</span>`);
+    }
+    if (dev.is_rooted !== undefined) {
+      const cls = dev.is_rooted ? "alert" : "safe";
+      pills.push(`<span class="sec-pill ${cls}">${dev.is_rooted ? "⚠️ Root Detected" : "🛡️ Non-Root"}</span>`);
+    }
+    if (dev.bootloader_locked !== null && dev.bootloader_locked !== undefined) {
+      const cls = dev.bootloader_locked ? "safe" : "warn";
+      pills.push(`<span class="sec-pill ${cls}">${dev.bootloader_locked ? "🔒 Bootloader Locked" : "🔓 Bootloader Unlocked"}</span>`);
+    }
+    if (dev.debuggable) {
+      pills.push(`<span class="sec-pill warn">⚙️ Debuggable Build</span>`);
+    }
+    secEl.innerHTML = pills.join("");
+  }
 
   document.getElementById("rCritical").textContent = sum.CRITICAL || 0;
   document.getElementById("rHigh").textContent     = sum.HIGH     || 0;
@@ -644,6 +663,38 @@ async function loadScanHistory() {
     histEl.style.display = "block";
   } catch (e) {
     // history is non-critical, fail silently
+  }
+}
+
+// ── Wi-Fi Connection & Report Export ──────────────────────────────
+async function connectWifi() {
+  const hostInput = document.getElementById("wifiHost");
+  const hostVal = hostInput?.value?.trim();
+  if (!hostVal) {
+    showToast("Please enter device IP (e.g. 192.168.1.50 or 192.168.1.50:5555)", "warning");
+    return;
+  }
+  const btn = document.getElementById("btnWifi");
+  btn.disabled = true;
+  btn.textContent = "Connecting...";
+
+  let [host, port] = hostVal.split(":");
+  port = port || "5555";
+
+  try {
+    const res = await fetch(`${API}/api/android/connect?host=${encodeURIComponent(host)}&port=${encodeURIComponent(port)}`, { method: "POST" });
+    const data = await res.json();
+    if (data.success) {
+      showToast(`Connected to ${host}:${port}! Detecting device...`, "success");
+      await detectDevice();
+    } else {
+      showToast(`Wi-Fi connection failed: ${data.message || 'Check IP and ensure Wireless Debugging is enabled'}`, "error");
+    }
+  } catch (e) {
+    showToast(`Wi-Fi error: ${e.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📶 Connect Wi-Fi";
   }
 }
 

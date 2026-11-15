@@ -122,7 +122,29 @@ async def get_device_info(serial: str) -> dict:
         )
         info[key] = out if code == 0 else ""
 
+    # Extended mobile security checks
+    code, out, _ = await loop.run_in_executor(None, lambda: _run_adb("shell", "getenforce", serial=serial))
+    info["selinux"] = out.strip() if code == 0 else "Unknown"
+
+    code, out, _ = await loop.run_in_executor(None, lambda: _run_adb("shell", "which su", serial=serial))
+    info["is_rooted"] = (code == 0 and bool(out.strip()))
+
+    code, out, _ = await loop.run_in_executor(None, lambda: _run_adb("shell", "getprop", "ro.boot.flash.locked", serial=serial))
+    info["bootloader_locked"] = (out.strip() == "1") if (code == 0 and out.strip()) else None
+
+    code, out, _ = await loop.run_in_executor(None, lambda: _run_adb("shell", "getprop", "ro.debuggable", serial=serial))
+    info["debuggable"] = (out.strip() == "1") if code == 0 and out.strip() else False
+
     return info
+
+
+async def connect_wireless(host: str, port: int = 5555) -> dict:
+    """Connect to an Android device over Wi-Fi / TCP via ADB."""
+    loop = asyncio.get_event_loop()
+    code, out, err = await loop.run_in_executor(None, lambda: _run_adb("connect", f"{host}:{port}"))
+    text = (out + " " + err).strip()
+    success = "connected to" in text.lower()
+    return {"success": success, "message": text}
 
 
 async def get_installed_packages(serial: str) -> list[dict]:
@@ -197,14 +219,60 @@ def _parse_security_patch(patch_str: str) -> datetime | None:
         return None
 
 
+GENERIC_PACKAGE_TOKENS = {
+    "com", "org", "net", "io", "app", "apps", "android", "google",
+    "samsung", "huawei", "xiaomi", "1", "2", "3", "system", "core",
+    "service", "services", "client", "ui", "framework", "provider",
+    "internal", "base", "main", "tools", "support", "media", "view",
+    "player", "data", "file", "files", "browser", "engine", "common",
+    "default", "manager", "plugin", "module", "device", "mobile", "lib"
+}
+
+
+def _is_android_version_affected(affected_str: str, desc_str: str, dev_ver: str) -> bool:
+    """Check if device's Android major version is in affected list."""
+    if not dev_ver:
+        return True
+    major = dev_ver.split(".")[0].strip()
+    text = f"{affected_str or ''} {desc_str or ''}".lower()
+    matches = re.findall(r'\bandroid\s*(?:os\s*)?([0-9]{1,2}(?:\.[0-9]+)?)\b', text)
+    if matches:
+        majors = {m.split(".")[0] for m in matches}
+        return major in majors
+    return True
+
+
+def _is_package_vulnerable(installed_ver: str, affected_str: str) -> bool:
+    """
+    Compare installed app version to affected version ranges in CVE.
+    Returns False if installed version is strictly newer than the highest affected version.
+    """
+    if not installed_ver or installed_ver in ("unknown", "", "null") or not affected_str:
+        return True
+    inst_nums = re.findall(r'\d+', installed_ver)
+    if not inst_nums:
+        return True
+    inst_tuple = tuple(int(x) for x in inst_nums[:4])
+
+    targets = re.findall(r'(?:up to|<=|<)\s*([\d\.]+)', affected_str, re.IGNORECASE)
+    for t in targets:
+        t_nums = re.findall(r'\d+', t)
+        if t_nums:
+            t_tuple = tuple(int(x) for x in t_nums[:4])
+            if inst_tuple > t_tuple:
+                return False
+    return True
+
+
 async def match_android_cves(device_info: dict, packages: list[dict]) -> list[dict]:
     """
     Query the CVE database for vulnerabilities relevant to this Android device.
 
     Matching strategy:
-      1. Android OS CVEs — vendor='google', product='android', published after security patch date
+      1. Android OS CVEs — vendor='google', product='android', published after security patch date,
+         verified against the device's Android major version.
       2. Kernel CVEs     — vendor='linux', product='linux_kernel'
-      3. Package CVEs    — match installed package names against product column
+      3. Package CVEs    — match installed app packages and compare version against affected ranges
       4. Manufacturer CVEs — match device manufacturer
     """
     android_version   = device_info.get("android_version", "")
@@ -214,29 +282,27 @@ async def match_android_cves(device_info: dict, packages: list[dict]) -> list[di
     patch_date = _parse_security_patch(security_patch)
     patch_date_str = patch_date.strftime("%Y-%m-%d") if patch_date else "1970-01-01"
 
-    # Build a set of package name fragments for matching (lowercase)
-    pkg_names = {p["package_name"].lower() for p in packages}
-    # Extract simple app name from reverse-domain: com.google.android.apps.maps → maps, android
-    pkg_fragments = set()
-    for p in pkg_names:
-        parts = p.split(".")
-        pkg_fragments.update(parts)
-    # Remove very generic fragments
-    pkg_fragments -= {"com", "org", "net", "app", "apps", "android", "google",
-                      "samsung", "huawei", "xiaomi", "1", "2", "3"}
+    # Build fragment map -> (pkg_name, version)
+    frag_to_pkg: dict[str, tuple[str, str]] = {}
+    for p in packages:
+        p_name = p.get("package_name", "").lower()
+        p_ver  = p.get("version", "unknown")
+        parts = p_name.split(".")
+        for part in parts:
+            if len(part) >= 5 and part not in GENERIC_PACKAGE_TOKENS:
+                frag_to_pkg[part] = (p["package_name"], p_ver)
 
     matched_cves = []
+    seen = set()
 
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
 
-        # ── 1. Android OS CVEs ────────────────────────────────────────────
+        # ── 1. Android OS CVEs (filtered for vendor and version) ─────────
         async with db.execute("""
             SELECT * FROM cves
-            WHERE (
-                (vendor LIKE '%google%' AND product LIKE '%android%')
-                OR description LIKE '%android%'
-            )
+            WHERE vendor LIKE '%google%'
+            AND (product LIKE '%android%' OR product = 'android_os')
             AND published > ?
             ORDER BY cvss_score DESC NULLS LAST, published DESC
             LIMIT 200
@@ -244,31 +310,34 @@ async def match_android_cves(device_info: dict, packages: list[dict]) -> list[di
             rows = await cur.fetchall()
             for row in rows:
                 cve = dict(row)
-                cve["match_reason"] = "Android OS — published after your security patch date"
-                cve["match_category"] = "os"
-                matched_cves.append(cve)
+                if not _is_android_version_affected(cve.get("affected_versions", ""), cve.get("description", ""), android_version):
+                    continue
+                if cve["cve_id"] not in seen:
+                    cve["match_reason"] = f"Android {android_version} OS — unpatched since {security_patch or 'unknown'}"
+                    cve["match_category"] = "os"
+                    matched_cves.append(cve)
+                    seen.add(cve["cve_id"])
 
         # ── 2. Linux Kernel CVEs ──────────────────────────────────────────
         async with db.execute("""
             SELECT * FROM cves
             WHERE vendor LIKE '%linux%'
-            AND (product LIKE '%linux_kernel%' OR product LIKE '%kernel%')
+            AND (product = 'linux_kernel' OR product LIKE 'linux_kernel%')
             AND published > ?
             ORDER BY cvss_score DESC NULLS LAST, published DESC
             LIMIT 50
         """, (patch_date_str,)) as cur:
             rows = await cur.fetchall()
-            seen = {c["cve_id"] for c in matched_cves}
             for row in rows:
                 cve = dict(row)
                 if cve["cve_id"] not in seen:
-                    cve["match_reason"] = "Linux kernel — affects Android's underlying kernel"
+                    cve["match_reason"] = "Linux kernel — affects underlying kernel published after patch date"
                     cve["match_category"] = "kernel"
                     matched_cves.append(cve)
                     seen.add(cve["cve_id"])
 
         # ── 3. Manufacturer CVEs ──────────────────────────────────────────
-        if manufacturer:
+        if manufacturer and manufacturer not in ("unknown", "generic"):
             async with db.execute("""
                 SELECT * FROM cves
                 WHERE vendor LIKE ?
@@ -277,7 +346,6 @@ async def match_android_cves(device_info: dict, packages: list[dict]) -> list[di
                 LIMIT 50
             """, (f"%{manufacturer}%", patch_date_str)) as cur:
                 rows = await cur.fetchall()
-                seen = {c["cve_id"] for c in matched_cves}
                 for row in rows:
                     cve = dict(row)
                     if cve["cve_id"] not in seen:
@@ -286,28 +354,29 @@ async def match_android_cves(device_info: dict, packages: list[dict]) -> list[di
                         matched_cves.append(cve)
                         seen.add(cve["cve_id"])
 
-        # ── 4. Installed Package CVEs ─────────────────────────────────────
-        # Match top-level package fragments against product column
-        seen = {c["cve_id"] for c in matched_cves}
-        for fragment in list(pkg_fragments)[:40]:  # cap to avoid too many queries
-            if len(fragment) < 4:  # skip too-short fragments
-                continue
+        # ── 4. Installed Package CVEs with Version Comparison ─────────────
+        for fragment, (pkg_name, pkg_ver) in list(frag_to_pkg.items())[:30]:
             async with db.execute("""
                 SELECT * FROM cves
                 WHERE product LIKE ?
                 ORDER BY cvss_score DESC NULLS LAST
-                LIMIT 10
+                LIMIT 5
             """, (f"%{fragment}%",)) as cur:
                 rows = await cur.fetchall()
                 for row in rows:
                     cve = dict(row)
-                    if cve["cve_id"] not in seen:
-                        cve["match_reason"] = f"Installed package match: '{fragment}'"
-                        cve["match_category"] = "package"
-                        matched_cves.append(cve)
-                        seen.add(cve["cve_id"])
+                    if cve["cve_id"] in seen:
+                        continue
+                    # Check if user's installed version is actually vulnerable
+                    if not _is_package_vulnerable(pkg_ver, cve.get("affected_versions", "")):
+                        continue
+                    ver_label = f" (v{pkg_ver})" if pkg_ver and pkg_ver != "unknown" else ""
+                    cve["match_reason"] = f"Installed app '{pkg_name}'{ver_label} matches vulnerable product '{cve.get('product')}'"
+                    cve["match_category"] = "package"
+                    matched_cves.append(cve)
+                    seen.add(cve["cve_id"])
 
-    # Sort final results: CRITICAL first, then by CVSS score
+    # Sort final results: CRITICAL first, then by CVSS score or EPSS
     severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
     matched_cves.sort(key=lambda c: (
         severity_order.get(c.get("severity", "UNKNOWN"), 4),
@@ -442,9 +511,27 @@ async def _save_scan(report: dict):
                 "device": report["device"],
                 "severity_summary": report["severity_summary"],
                 "packages_scanned": report["packages_scanned"],
+                "vulnerabilities": report.get("vulnerabilities", []),
+                "scan_time": report["scan_time"],
             })
         ))
         await db.commit()
+
+
+async def get_scan_report(scan_id: int) -> dict | None:
+    """Retrieve full details of a past scan report by ID."""
+    import json as _json
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT id, scan_time, report_json FROM android_scans WHERE id = ?", (scan_id,)) as cur:
+            row = await cur.fetchone()
+            if row:
+                try:
+                    data = _json.loads(row[2])
+                    data["id"] = row[0]
+                    return data
+                except Exception:
+                    pass
+    return None
 
 
 async def get_scan_history() -> list[dict]:

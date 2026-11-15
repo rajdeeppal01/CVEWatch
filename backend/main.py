@@ -31,7 +31,8 @@ from fastapi.staticfiles import StaticFiles
 from database import DB_PATH, init_db, get_cves, get_cve_detail, get_stats
 from fetcher import run_fetch, INITIAL_DAYS_BACK
 from android_scanner import (
-    check_adb_available, list_devices, run_scan, get_scan_history
+    check_adb_available, list_devices, run_scan, get_scan_history,
+    connect_wireless, get_scan_report
 )
 
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
@@ -244,3 +245,22 @@ async def android_history():
     """Return past Android scan summaries."""
     history = await get_scan_history()
     return {"scans": history}
+
+
+@app.post("/api/android/connect")
+async def android_connect(
+    host: str = Query(..., description="Device IP address"),
+    port: int = Query(default=5555, description="Port (default: 5555)")
+):
+    """Connect to an Android device over Wi-Fi / TCP via ADB."""
+    res = await connect_wireless(host, port)
+    return res
+
+
+@app.get("/api/android/export/{scan_id}")
+async def export_scan_data(scan_id: int):
+    """Retrieve full past scan report for export."""
+    data = await get_scan_report(scan_id)
+    if not data:
+        raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found")
+    return data

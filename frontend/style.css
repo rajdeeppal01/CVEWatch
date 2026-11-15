@@ -900,3 +900,77 @@ tbody td {
 .epss-mid  { color: var(--high); }
 .epss-low  { color: var(--text-dim); }
 
+.wifi-connect-bar {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  align-items: center;
+}
+.wifi-connect-bar input {
+  flex: 1;
+  max-width: 320px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  padding: 8px 14px;
+  font-size: 13px;
+  outline: none;
+}
+.wifi-connect-bar input:focus {
+  border-color: var(--accent);
+}
+.btn-wifi {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-light);
+  color: var(--text);
+  padding: 8px 16px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.btn-wifi:hover {
+  background: var(--accent);
+  color: var(--bg);
+  border-color: var(--accent);
+}
+
+.report-security-pills {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.sec-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.sec-pill.safe  { color: var(--low);  border-color: var(--low-dim);  background: var(--low-dim); }
+.sec-pill.warn  { color: var(--high); border-color: var(--high-dim); background: var(--high-dim); }
+.sec-pill.alert { color: var(--critical); border-color: var(--critical-dim); background: var(--critical-dim); }
+
+.btn-export {
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  padding: 6px 14px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+  margin-left: auto;
+}
+.btn-export:hover {
+  background: var(--accent);
+  color: var(--bg);
+}

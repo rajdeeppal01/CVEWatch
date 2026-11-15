@@ -170,7 +170,10 @@
         <button class="btn-detect" id="btnDetect" onclick="detectDevice()">🔍 Detect Device</button>
         <button class="btn-scan"   id="btnScan"   onclick="startScan()" disabled>▶ Start Scan</button>
       </div>
-
+      <div class="wifi-connect-bar">
+        <input type="text" id="wifiHost" placeholder="Wi-Fi ADB IP or IP:Port (e.g. 192.168.1.100:5555)" />
+        <button class="btn-wifi" id="btnWifi" onclick="connectWifi()">📶 Connect Wi-Fi</button>
+      </div>
     </section>
 
     <!-- ADB Setup Instructions -->
@@ -210,12 +213,12 @@
         <div class="report-device-info">
           <div class="report-device-name" id="reportDeviceName">—</div>
           <div class="report-device-details" id="reportDeviceDetails">—</div>
-          
+          <div class="report-security-pills" id="reportSecurityPills"></div>
         </div>
         <div class="report-scan-meta">
           <span id="reportScanTime">—</span>
           <span id="reportPackages">—</span>
-          
+          <button class="btn-export" id="btnExport" onclick="exportScanReport()">📥 Export Report</button>
         </div>
       </div>
 
