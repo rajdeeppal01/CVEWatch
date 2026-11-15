@@ -51,6 +51,10 @@
       <div class="stat-label">PATCH AVAILABLE</div>
       <div class="stat-value" id="statPatched">—</div>
     </div>
+    <div class="stat-card exploited">
+      <div class="stat-label">EXPLOIT / KEV</div>
+      <div class="stat-value" id="statExploited">—</div>
+    </div>
   </section>
 
   <!-- ── Tab Navigation ────────────────────────────────────────── -->
@@ -82,7 +86,15 @@
         <select id="filterSort" onchange="loadCVEs()">
           <option value="published">Published Date</option>
           <option value="cvss_score">CVSS Score</option>
+          <option value="epss_score">EPSS Exploit Prob</option>
         </select>
+      </div>
+      <div class="filter-group filter-checkbox-group">
+        <label>&nbsp;</label>
+        <label class="checkbox-label" title="Show only CVEs with active exploits or CISA KEV listing">
+          <input type="checkbox" id="filterExploitOnly" onchange="loadCVEs()" />
+          ⚡ Exploit / KEV
+        </label>
       </div>
       <div class="filter-group search-group">
         <label>Search</label>
@@ -120,6 +132,8 @@
               <th>CVE ID</th>
               <th>Severity</th>
               <th>CVSS</th>
+              <th>EPSS</th>
+              <th>Threat</th>
               <th>Vendor / Product</th>
               <th>Published</th>
               <th>Patch</th>
@@ -156,6 +170,7 @@
         <button class="btn-detect" id="btnDetect" onclick="detectDevice()">🔍 Detect Device</button>
         <button class="btn-scan"   id="btnScan"   onclick="startScan()" disabled>▶ Start Scan</button>
       </div>
+
     </section>
 
     <!-- ADB Setup Instructions -->
@@ -195,10 +210,12 @@
         <div class="report-device-info">
           <div class="report-device-name" id="reportDeviceName">—</div>
           <div class="report-device-details" id="reportDeviceDetails">—</div>
+          
         </div>
         <div class="report-scan-meta">
           <span id="reportScanTime">—</span>
           <span id="reportPackages">—</span>
+          
         </div>
       </div>
 
@@ -322,6 +339,14 @@
           <div class="meta-item">
             <span class="meta-label">Patch Available</span>
             <span class="meta-value" id="modalPatch">—</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">EPSS Exploit Prob</span>
+            <span class="meta-value" id="modalEpss">—</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Threat Status</span>
+            <span class="meta-value" id="modalThreatStatus">—</span>
           </div>
         </div>
 

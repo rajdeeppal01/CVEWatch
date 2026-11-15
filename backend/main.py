@@ -128,13 +128,14 @@ async def stats():
 async def list_cves(
     severity: str = Query(default="ALL", description="CRITICAL|HIGH|MEDIUM|LOW|ALL"),
     search: str = Query(default=None, description="Search CVE ID, description, vendor, product"),
+    exploit_only: bool = Query(default=False, description="Filter for CVEs with active exploits or CISA KEV listing"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    sort_by: str = Query(default="published", description="published|cvss_score|severity"),
+    sort_by: str = Query(default="published", description="published|cvss_score|severity|epss_score"),
     sort_order: str = Query(default="desc", description="asc|desc"),
 ):
     async with aiosqlite.connect(DB_PATH) as db:
-        results, total = await get_cves(db, severity, search, limit, offset, sort_by, sort_order)
+        results, total = await get_cves(db, severity, search, exploit_only, limit, offset, sort_by, sort_order)
     return {"cves": results, "count": len(results), "total": total, "limit": limit, "offset": offset}
 
 

@@ -87,6 +87,7 @@ async function loadStats() {
     document.getElementById("statLow").textContent      = s.low?.toLocaleString()      ?? "—";
     document.getElementById("statTotal").textContent    = s.total?.toLocaleString()    ?? "—";
     document.getElementById("statPatched").textContent  = s.patched?.toLocaleString()  ?? "—";
+    document.getElementById("statExploited").textContent = s.exploited?.toLocaleString() ?? "—";
 
     if (s.last_fetch) {
       const d = new Date(s.last_fetch.at);
@@ -101,11 +102,12 @@ async function loadStats() {
 async function loadCVEs(resetPage = true) {
   if (resetPage) currentPage = 0;
 
-  const severity  = document.getElementById("filterSeverity").value;
-  const sortBy    = document.getElementById("filterSort").value;
-  const search    = document.getElementById("searchInput").value.trim();
-  currentLimit    = parseInt(document.getElementById("filterLimit").value);
-  const offset    = currentPage * currentLimit;
+  const severity    = document.getElementById("filterSeverity").value;
+  const sortBy      = document.getElementById("filterSort").value;
+  const search      = document.getElementById("searchInput").value.trim();
+  const exploitOnly = document.getElementById("filterExploitOnly")?.checked;
+  currentLimit      = parseInt(document.getElementById("filterLimit").value);
+  const offset      = currentPage * currentLimit;
 
   const params = new URLSearchParams({
     severity,
@@ -115,9 +117,10 @@ async function loadCVEs(resetPage = true) {
     offset,
   });
   if (search) params.append("search", search);
+  if (exploitOnly) params.append("exploit_only", "true");
 
   const tbody = document.getElementById("cveTableBody");
-  tbody.innerHTML = `<tr><td colspan="8" class="loading-row">Loading...</td></tr>`;
+  tbody.innerHTML = `<tr><td colspan="10" class="loading-row">Loading...</td></tr>`;
 
   try {
     const res = await fetch(`${API}/api/cves?${params}`);
@@ -140,7 +143,7 @@ async function loadCVEs(resetPage = true) {
     }
 
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="8" class="loading-row" style="color:var(--critical)">
+    tbody.innerHTML = `<tr><td colspan="10" class="loading-row" style="color:var(--critical)">
       Failed to load CVEs: ${e.message}</td></tr>`;
   }
 }
@@ -149,7 +152,7 @@ function renderTable(cves) {
   const tbody = document.getElementById("cveTableBody");
 
   if (!cves.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="loading-row">No CVEs match your filters.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="loading-row">No CVEs match your filters.</td></tr>`;
     return;
   }
 
@@ -157,17 +160,27 @@ function renderTable(cves) {
     const scoreClass = cvssClass(cve.cvss_score);
     const dateShort  = cve.published ? cve.published.slice(0, 10) : "—";
     const vendor     = [cve.vendor, cve.product].filter(Boolean).join(" / ") || "—";
-    const summary    = truncate(cve.description, 90);
+    const summary    = truncate(cve.description, 80);
     const patchIcon  = cve.patch_available ? `<span class="patch-yes" title="Patch available">✓</span>`
                                            : `<span class="patch-no"  title="No patch">—</span>`;
     const severity   = cve.severity || "UNKNOWN";
     const badgeLabel = severity === "UNKNOWN" ? "PENDING" : severity;
+
+    const epssPct = (cve.epss_score !== null && cve.epss_score !== undefined)
+      ? `${(cve.epss_score * 100).toFixed(1)}%`
+      : '—';
+    const epssLevel = (cve.epss_score || 0) >= 0.2 ? 'epss-high' : ((cve.epss_score || 0) >= 0.05 ? 'epss-mid' : 'epss-low');
+    const threatBadge = cve.has_exploit
+      ? `<span class="badge-exploit" title="Public Exploit / CISA KEV">⚡ EXPLOIT</span>`
+      : `<span class="badge-clean">—</span>`;
 
     return `
       <tr onclick="openModal('${escHtml(cve.cve_id)}')">
         <td class="cve-id-cell">${escHtml(cve.cve_id)}</td>
         <td><span class="badge badge-${severity}">${badgeLabel}</span></td>
         <td class="cvss-score ${scoreClass}">${cve.cvss_score ?? '—'}</td>
+        <td class="epss-score ${epssLevel}">${epssPct}</td>
+        <td style="text-align:center">${threatBadge}</td>
         <td class="vendor-cell">${escHtml(vendor)}</td>
         <td class="date-cell">${dateShort}</td>
         <td style="text-align:center">${patchIcon}</td>
@@ -179,11 +192,11 @@ function renderTable(cves) {
   }).join("");
 }
 
-function updatePagination(total, count) {
-  const totalPages = Math.ceil(total / currentLimit) || 1;
+function updatePagination(total, pageCount) {
+  const totalPages = Math.max(1, Math.ceil(total / currentLimit));
   document.getElementById("pageInfo").textContent = `Page ${currentPage + 1} of ${totalPages}`;
   document.getElementById("btnPrev").disabled     = currentPage === 0;
-  document.getElementById("btnNext").disabled     = (currentPage + 1) >= totalPages || count < currentLimit;
+  document.getElementById("btnNext").disabled     = (currentPage + 1) >= totalPages || pageCount === 0;
 }
 
 function prevPage() {
@@ -245,6 +258,22 @@ async function openModal(cveId) {
     document.getElementById("modalModified").textContent   = formatDate(cve.modified);
     document.getElementById("modalVector").textContent     = cve.cvss_vector || "—";
     document.getElementById("modalPatch").textContent      = cve.patch_available ? "✅ Yes" : "❌ Not confirmed";
+
+    const epssEl = document.getElementById("modalEpss");
+    if (epssEl) {
+      if (cve.epss_score !== null && cve.epss_score !== undefined) {
+        const pct = (cve.epss_score * 100).toFixed(2);
+        const rank = cve.epss_percentile ? ` (Top ${(100 - cve.epss_percentile * 100).toFixed(1)}% percentile)` : '';
+        epssEl.textContent = `${pct}% probability${rank}`;
+      } else {
+        epssEl.textContent = "— (Not yet scored)";
+      }
+    }
+    const threatEl = document.getElementById("modalThreatStatus");
+    if (threatEl) {
+      threatEl.textContent = cve.has_exploit ? "⚡ Public Exploit / CISA KEV Listed" : "No active public exploit known";
+      threatEl.style.color = cve.has_exploit ? "#f72585" : "inherit";
+    }
 
     // Remediation steps — split on " | "
     const remEl = document.getElementById("modalRemediation");
@@ -504,6 +533,9 @@ function renderScanReport(report) {
   document.getElementById("reportPackages").textContent =
     `${report.packages_scanned.toLocaleString()} packages scanned`;
 
+  // Render extended hardware security indicators
+
+
   document.getElementById("rCritical").textContent = sum.CRITICAL || 0;
   document.getElementById("rHigh").textContent     = sum.HIGH     || 0;
   document.getElementById("rMedium").textContent   = sum.MEDIUM   || 0;
@@ -613,6 +645,23 @@ async function loadScanHistory() {
   } catch (e) {
     // history is non-critical, fail silently
   }
+}
+
+function exportScanReport() {
+  if (!currentScanReport) {
+    showToast("No active scan report to export.", "warning");
+    return;
+  }
+  const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(currentScanReport, null, 2));
+  const downloadAnchor = document.createElement("a");
+  const devName = `${currentScanReport.device?.manufacturer || ''}_${currentScanReport.device?.model || 'android'}`.replace(/\s+/g, '_');
+  const dateStr = new Date().toISOString().slice(0, 10);
+  downloadAnchor.setAttribute("href", dataStr);
+  downloadAnchor.setAttribute("download", `CVEWatch_Scan_${devName}_${dateStr}.json`);
+  document.body.appendChild(downloadAnchor);
+  downloadAnchor.click();
+  downloadAnchor.remove();
+  showToast("Scan report downloaded as JSON!", "success");
 }
 
 // Listen for android scan complete SSE events

@@ -48,6 +48,19 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_severity ON cves(severity);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_cvss_score ON cves(cvss_score DESC);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_vendor_product ON cves(vendor, product);")
+
+        # Dynamic migrations: ensure EPSS and exploit tracking columns exist
+        async with db.execute("PRAGMA table_info(cves)") as cur:
+            cols = [row[1] for row in await cur.fetchall()]
+            if "epss_score" not in cols:
+                await db.execute("ALTER TABLE cves ADD COLUMN epss_score REAL")
+            if "epss_percentile" not in cols:
+                await db.execute("ALTER TABLE cves ADD COLUMN epss_percentile REAL")
+            if "has_exploit" not in cols:
+                await db.execute("ALTER TABLE cves ADD COLUMN has_exploit INTEGER DEFAULT 0")
+
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_epss ON cves(epss_score DESC);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_exploit ON cves(has_exploit);")
         await db.commit()
 
 
@@ -61,28 +74,33 @@ async def upsert_cve(db, cve: dict):
             INSERT INTO cves
                 (cve_id, published, modified, severity, cvss_score, cvss_vector,
                  description, "references", remediation, cwe, vendor, product,
-                 affected_versions, patch_available, source)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 affected_versions, patch_available, source,
+                 epss_score, epss_percentile, has_exploit)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
             cve["cve_id"], cve["published"], cve["modified"],
             cve["severity"], cve["cvss_score"], cve["cvss_vector"],
             cve["description"], cve["references"], cve["remediation"],
             cve["cwe"], cve["vendor"], cve["product"],
-            cve["affected_versions"], cve["patch_available"], cve["source"]
+            cve["affected_versions"], cve["patch_available"], cve["source"],
+            cve.get("epss_score"), cve.get("epss_percentile"), cve.get("has_exploit", 0)
         ))
         return "new"
     elif row[0] != cve["modified"]:
         await db.execute("""
             UPDATE cves SET
                 modified=?, severity=?, cvss_score=?, cvss_vector=?,
-                description=?, references=?, remediation=?, cwe=?,
-                vendor=?, product=?, affected_versions=?, patch_available=?, source=?
+                description=?, "references"=?, remediation=?, cwe=?,
+                vendor=?, product=?, affected_versions=?, patch_available=?, source=?,
+                epss_score=?, epss_percentile=?, has_exploit=?
             WHERE cve_id=?
         """, (
             cve["modified"], cve["severity"], cve["cvss_score"], cve["cvss_vector"],
             cve["description"], cve["references"], cve["remediation"], cve["cwe"],
             cve["vendor"], cve["product"], cve["affected_versions"],
-            cve["patch_available"], cve["source"], cve["cve_id"]
+            cve["patch_available"], cve["source"],
+            cve.get("epss_score"), cve.get("epss_percentile"), cve.get("has_exploit", 0),
+            cve["cve_id"]
         ))
         return "updated"
     return "unchanged"
@@ -121,7 +139,8 @@ async def batch_upsert_cves(db, cve_records: list[dict]) -> tuple[int, int]:
                     c["severity"], c["cvss_score"], c["cvss_vector"],
                     c["description"], c["references"], c["remediation"],
                     c["cwe"], c["vendor"], c["product"],
-                    c["affected_versions"], c["patch_available"], c["source"]
+                    c["affected_versions"], c["patch_available"], c["source"],
+                    c.get("epss_score"), c.get("epss_percentile"), c.get("has_exploit", 0)
                 ))
             elif existing_map[c_id] != c["modified"]:
                 to_update.append((
@@ -129,6 +148,7 @@ async def batch_upsert_cves(db, cve_records: list[dict]) -> tuple[int, int]:
                     c["description"], c["references"], c["remediation"], c["cwe"],
                     c["vendor"], c["product"], c["affected_versions"],
                     c["patch_available"], c["source"],
+                    c.get("epss_score"), c.get("epss_percentile"), c.get("has_exploit", 0),
                     c["cve_id"]
                 ))
 
@@ -137,8 +157,9 @@ async def batch_upsert_cves(db, cve_records: list[dict]) -> tuple[int, int]:
                 INSERT INTO cves
                     (cve_id, published, modified, severity, cvss_score, cvss_vector,
                      description, "references", remediation, cwe, vendor, product,
-                     affected_versions, patch_available, source)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     affected_versions, patch_available, source,
+                     epss_score, epss_percentile, has_exploit)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, to_insert)
             new_count += len(to_insert)
 
@@ -147,7 +168,8 @@ async def batch_upsert_cves(db, cve_records: list[dict]) -> tuple[int, int]:
                 UPDATE cves SET
                     modified=?, severity=?, cvss_score=?, cvss_vector=?,
                     description=?, "references"=?, remediation=?, cwe=?,
-                    vendor=?, product=?, affected_versions=?, patch_available=?, source=?
+                    vendor=?, product=?, affected_versions=?, patch_available=?, source=?,
+                    epss_score=?, epss_percentile=?, has_exploit=?
                 WHERE cve_id=?
             """, to_update)
             updated_count += len(to_update)
@@ -159,13 +181,14 @@ async def get_cves(
     db,
     severity: str = None,
     search: str = None,
+    exploit_only: bool = False,
     limit: int = 50,
     offset: int = 0,
     sort_by: str = "published",
     sort_order: str = "desc"
-):
-    """Query CVEs with optional filters."""
-    allowed_sort = {"published", "modified", "cvss_score", "severity"}
+) -> tuple[list[dict], int]:
+    """Query CVEs with optional filters. Returns (rows, total_count)."""
+    allowed_sort = {"published", "modified", "cvss_score", "severity", "epss_score"}
     if sort_by not in allowed_sort:
         sort_by = "published"
     sort_order = "DESC" if sort_order.lower() == "desc" else "ASC"
@@ -177,6 +200,9 @@ async def get_cves(
         conditions.append("severity = ?")
         params.append(severity.upper())
 
+    if exploit_only:
+        conditions.append("has_exploit = 1")
+
     if search:
         conditions.append("(cve_id LIKE ? OR description LIKE ? OR product LIKE ? OR vendor LIKE ?)")
         like = f"%{search}%"
@@ -184,27 +210,28 @@ async def get_cves(
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
-    # Total count query for accurate frontend pagination
+    # 1. Total matching count for pagination
     count_query = f"SELECT COUNT(*) FROM cves {where}"
     async with db.execute(count_query, params) as cur:
-        total = (await cur.fetchone())[0]
+        total_count = (await cur.fetchone())[0]
 
+    # 2. Paginated rows
     query = f"""
         SELECT cve_id, published, modified, severity, cvss_score,
                description, remediation, cwe, vendor, product,
-               affected_versions, patch_available, source
+               affected_versions, patch_available, source,
+               epss_score, epss_percentile, has_exploit
         FROM cves
         {where}
         ORDER BY {sort_by} {sort_order}
         LIMIT ? OFFSET ?
     """
-    params.extend([limit, offset])
+    page_params = list(params) + [limit, offset]
 
-    async with db.execute(query, params) as cur:
+    async with db.execute(query, page_params) as cur:
         rows = await cur.fetchall()
         columns = [d[0] for d in cur.description]
-        results = [dict(zip(columns, row)) for row in rows]
-        return results, total
+        return [dict(zip(columns, row)) for row in rows], total_count
 
 
 async def get_cve_detail(db, cve_id: str):
@@ -232,6 +259,8 @@ async def get_stats(db):
         stats["low"] = (await cur.fetchone())[0]
     async with db.execute("SELECT COUNT(*) FROM cves WHERE patch_available=1") as cur:
         stats["patched"] = (await cur.fetchone())[0]
+    async with db.execute("SELECT COUNT(*) FROM cves WHERE has_exploit=1") as cur:
+        stats["exploited"] = (await cur.fetchone())[0]
     async with db.execute(
         "SELECT fetched_at, new_count, updated_count, status FROM fetch_log ORDER BY id DESC LIMIT 1"
     ) as cur:

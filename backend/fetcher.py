@@ -30,6 +30,19 @@ REFRESH_DAYS_BACK = 1  # for scheduled refreshes
 NVD_PAGE_SIZE = 2000   # NVD API v2 maximum page size
 
 
+def _detect_exploit(cve_id: str, refs: str, cisa_kev_ids: set) -> int:
+    """Returns 1 if there is a known public exploit, PoC, or CISA KEV listing."""
+    if cve_id in cisa_kev_ids:
+        return 1
+    refs_lower = refs.lower()
+    exploit_keywords = [
+        "exploit-db.com", "packetstormsecurity", "metasploit",
+        "/exploit", "/poc", "0day", "github.com/projectdiscovery/nuclei-templates",
+        "edb-id", "seclists.org/fulldisclosure", "github.com/rapid7/metasploit-framework"
+    ]
+    return 1 if any(kw in refs_lower for kw in exploit_keywords) else 0
+
+
 def _build_remediation(cve_data: dict, cisa_kev_ids: set) -> str:
     """Generate a human-readable remediation string from CVE data."""
     lines = []
@@ -38,6 +51,8 @@ def _build_remediation(cve_data: dict, cisa_kev_ids: set) -> str:
     # CISA KEV flag
     if cve_id in cisa_kev_ids:
         lines.append("⚠️  ACTIVELY EXPLOITED — CISA Known Exploited Vulnerability. Patch immediately.")
+    elif cve_data.get("has_exploit"):
+        lines.append("⚡ PUBLIC EXPLOIT / PoC DETECTED — High weaponization risk. Prioritize mitigation.")
 
     # Patch availability hint from references
     refs = cve_data.get("references", "")
@@ -160,6 +175,8 @@ def _parse_nvd_item(item: dict, cisa_kev_ids: set) -> dict:
                         versions.append(f">= {start}")
                 affected_versions = ", ".join(versions)
 
+    has_exploit = _detect_exploit(cve_id, refs, cisa_kev_ids)
+
     record = {
         "cve_id": cve_id,
         "published": published,
@@ -175,6 +192,9 @@ def _parse_nvd_item(item: dict, cisa_kev_ids: set) -> dict:
         "affected_versions": affected_versions,
         "patch_available": 0,
         "source": "NVD",
+        "has_exploit": has_exploit,
+        "epss_score": None,
+        "epss_percentile": None,
         "remediation": "",  # filled below
     }
     record["remediation"] = _build_remediation(record, cisa_kev_ids)
@@ -193,6 +213,38 @@ async def fetch_cisa_kev(session: aiohttp.ClientSession) -> set:
     return set()
 
 
+async def fetch_epss(session: aiohttp.ClientSession, cve_ids: list[str]) -> dict[str, dict]:
+    """
+    Fetch EPSS scores for a list of CVE IDs from FIRST.org API in batches of 80.
+    Returns { cve_id: {"score": float, "percentile": float} }
+    """
+    if not cve_ids:
+        return {}
+
+    epss_map = {}
+    chunk_size = 80
+    for i in range(0, len(cve_ids), chunk_size):
+        chunk = cve_ids[i:i + chunk_size]
+        url = f"https://api.first.org/data/v1/epss?cve={','.join(chunk)}"
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for item in data.get("data", []):
+                        cid = item.get("cve")
+                        try:
+                            score = float(item.get("epss", 0))
+                            percentile = float(item.get("percentile", 0))
+                            epss_map[cid] = {"score": score, "percentile": percentile}
+                        except (ValueError, TypeError):
+                            pass
+        except Exception as e:
+            logger.debug(f"EPSS batch fetch failed: {e}")
+        if i + chunk_size < len(cve_ids):
+            await asyncio.sleep(0.15)
+    return epss_map
+
+
 async def fetch_nvd_page(
     session: aiohttp.ClientSession,
     start_index: int,
@@ -200,7 +252,7 @@ async def fetch_nvd_page(
     pub_end: str,
     api_key: str = None
 ) -> dict:
-    """Fetch one page of NVD results."""
+    """Fetch one page of NVD results (up to NVD_PAGE_SIZE=2000)."""
     headers = {}
     if api_key:
         headers["apiKey"] = api_key
@@ -217,7 +269,7 @@ async def fetch_nvd_page(
 
     async with session.get(
         NVD_BASE, params=params, headers=headers,
-        timeout=aiohttp.ClientTimeout(total=60)
+        timeout=aiohttp.ClientTimeout(total=90)
     ) as resp:
         resp.raise_for_status()
         return await resp.json()
@@ -226,7 +278,7 @@ async def fetch_nvd_page(
 async def run_fetch(days_back: int = None) -> dict:
     """
     Main fetch routine. Pulls CVEs from NVD for the last `days_back` days
-    and upserts into the local SQLite database.
+    and batch-upserts into the local SQLite database.
     Returns a summary dict.
     """
     api_key = os.getenv("NVD_API_KEY", "")
@@ -260,6 +312,13 @@ async def run_fetch(days_back: int = None) -> dict:
             items = first_page.get("vulnerabilities", [])
             records = [_parse_nvd_item(item, cisa_kev_ids) for item in items]
 
+            # Enrich batch with EPSS scores
+            epss_data = await fetch_epss(session, [r["cve_id"] for r in records])
+            for r in records:
+                if r["cve_id"] in epss_data:
+                    r["epss_score"] = epss_data[r["cve_id"]]["score"]
+                    r["epss_percentile"] = epss_data[r["cve_id"]]["percentile"]
+
             async with aiosqlite.connect(DB_PATH) as db:
                 n, u = await batch_upsert_cves(db, records)
                 await db.commit()
@@ -272,6 +331,12 @@ async def run_fetch(days_back: int = None) -> dict:
                 page = await fetch_nvd_page(session, start_index, pub_start, pub_end, api_key)
                 items = page.get("vulnerabilities", [])
                 records = [_parse_nvd_item(item, cisa_kev_ids) for item in items]
+
+                epss_data = await fetch_epss(session, [r["cve_id"] for r in records])
+                for r in records:
+                    if r["cve_id"] in epss_data:
+                        r["epss_score"] = epss_data[r["cve_id"]]["score"]
+                        r["epss_percentile"] = epss_data[r["cve_id"]]["percentile"]
 
                 async with aiosqlite.connect(DB_PATH) as db:
                     n, u = await batch_upsert_cves(db, records)
