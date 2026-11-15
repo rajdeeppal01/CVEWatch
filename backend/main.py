@@ -134,8 +134,8 @@ async def list_cves(
     sort_order: str = Query(default="desc", description="asc|desc"),
 ):
     async with aiosqlite.connect(DB_PATH) as db:
-        results = await get_cves(db, severity, search, limit, offset, sort_by, sort_order)
-    return {"cves": results, "count": len(results), "offset": offset}
+        results, total = await get_cves(db, severity, search, limit, offset, sort_by, sort_order)
+    return {"cves": results, "count": len(results), "total": total, "limit": limit, "offset": offset}
 
 
 @app.get("/api/cves/{cve_id}")

@@ -17,7 +17,7 @@ import os
 from datetime import datetime, timezone, timedelta
 
 import aiosqlite
-from database import DB_PATH, upsert_cve
+from database import DB_PATH, upsert_cve, batch_upsert_cves
 
 logger = logging.getLogger("cvewatch.fetcher")
 
@@ -27,6 +27,7 @@ CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_v
 # How many days back to fetch on first run / incremental refresh
 INITIAL_DAYS_BACK = 30
 REFRESH_DAYS_BACK = 1  # for scheduled refreshes
+NVD_PAGE_SIZE = 2000   # NVD API v2 maximum page size
 
 
 def _build_remediation(cve_data: dict, cisa_kev_ids: set) -> str:
@@ -207,7 +208,7 @@ async def fetch_nvd_page(
     params = {
         "pubStartDate": pub_start,
         "pubEndDate": pub_end,
-        "resultsPerPage": 100,
+        "resultsPerPage": NVD_PAGE_SIZE,
         "startIndex": start_index,
     }
 
@@ -244,8 +245,8 @@ async def run_fetch(days_back: int = None) -> dict:
     updated_count = 0
     status = "ok"
 
-    connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
+    # Use secure session with standard TLS certificate validation
+    async with aiohttp.ClientSession() as session:
         # First get CISA KEV list for enrichment
         cisa_kev_ids = await fetch_cisa_kev(session)
         logger.info(f"CISA KEV loaded: {len(cisa_kev_ids)} entries")
@@ -256,25 +257,29 @@ async def run_fetch(days_back: int = None) -> dict:
             total = first_page.get("totalResults", 0)
             logger.info(f"Total CVEs to fetch: {total}")
 
-            all_items = first_page.get("vulnerabilities", [])
+            items = first_page.get("vulnerabilities", [])
+            records = [_parse_nvd_item(item, cisa_kev_ids) for item in items]
 
-            # Paginate through remaining results
-            start_index = 100
+            async with aiosqlite.connect(DB_PATH) as db:
+                n, u = await batch_upsert_cves(db, records)
+                await db.commit()
+                new_count += n
+                updated_count += u
+
+            # Paginate through remaining results in chunks of NVD_PAGE_SIZE (2000)
+            start_index = NVD_PAGE_SIZE
             while start_index < total:
                 page = await fetch_nvd_page(session, start_index, pub_start, pub_end, api_key)
-                all_items.extend(page.get("vulnerabilities", []))
-                start_index += 100
+                items = page.get("vulnerabilities", [])
+                records = [_parse_nvd_item(item, cisa_kev_ids) for item in items]
 
-            # Upsert into DB
-            async with aiosqlite.connect(DB_PATH) as db:
-                for item in all_items:
-                    record = _parse_nvd_item(item, cisa_kev_ids)
-                    result = await upsert_cve(db, record)
-                    if result == "new":
-                        new_count += 1
-                    elif result == "updated":
-                        updated_count += 1
-                await db.commit()
+                async with aiosqlite.connect(DB_PATH) as db:
+                    n, u = await batch_upsert_cves(db, records)
+                    await db.commit()
+                    new_count += n
+                    updated_count += u
+
+                start_index += NVD_PAGE_SIZE
 
             logger.info(f"Fetch complete: {new_count} new, {updated_count} updated")
 

@@ -122,13 +122,22 @@ async function loadCVEs(resetPage = true) {
   try {
     const res = await fetch(`${API}/api/cves?${params}`);
     if (!res.ok) throw new Error(res.statusText);
-    const { cves, count } = await res.json();
+    const data = await res.json();
+    const cves = data.cves || [];
+    const count = data.count || cves.length;
+    currentTotal = data.total !== undefined ? data.total : count;
 
-    currentTotal = count;
     renderTable(cves);
-    updatePagination(count);
-    document.getElementById("tableCount").textContent =
-      `Showing ${offset + 1}–${offset + count} CVEs`;
+    updatePagination(currentTotal, count);
+
+    if (currentTotal === 0) {
+      document.getElementById("tableCount").textContent = "0 CVEs";
+    } else {
+      const start = offset + 1;
+      const end = Math.min(offset + count, currentTotal);
+      document.getElementById("tableCount").textContent =
+        `Showing ${start}–${end} of ${currentTotal.toLocaleString()} CVEs`;
+    }
 
   } catch (e) {
     tbody.innerHTML = `<tr><td colspan="8" class="loading-row" style="color:var(--critical)">
@@ -170,11 +179,11 @@ function renderTable(cves) {
   }).join("");
 }
 
-function updatePagination(count) {
-  const totalPages = Math.ceil(currentTotal / currentLimit) || 1;
-  document.getElementById("pageInfo").textContent   = `Page ${currentPage + 1}`;
-  document.getElementById("btnPrev").disabled       = currentPage === 0;
-  document.getElementById("btnNext").disabled       = count < currentLimit;
+function updatePagination(total, count) {
+  const totalPages = Math.ceil(total / currentLimit) || 1;
+  document.getElementById("pageInfo").textContent = `Page ${currentPage + 1} of ${totalPages}`;
+  document.getElementById("btnPrev").disabled     = currentPage === 0;
+  document.getElementById("btnNext").disabled     = (currentPage + 1) >= totalPages || count < currentLimit;
 }
 
 function prevPage() {

@@ -10,8 +10,10 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "cvewatch.db")
 
 
 async def init_db():
-    """Create tables if they don't exist."""
+    """Create tables if they don't exist, enable WAL mode, and create indexes."""
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA synchronous=NORMAL;")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS cves (
                 cve_id      TEXT PRIMARY KEY,
@@ -41,6 +43,11 @@ async def init_db():
                 status      TEXT
             )
         """)
+        # Performance indexes for sorting, filtering, and lookups
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_published ON cves(published DESC);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_severity ON cves(severity);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_cvss_score ON cves(cvss_score DESC);")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_cves_vendor_product ON cves(vendor, product);")
         await db.commit()
 
 
@@ -81,6 +88,73 @@ async def upsert_cve(db, cve: dict):
     return "unchanged"
 
 
+async def batch_upsert_cves(db, cve_records: list[dict]) -> tuple[int, int]:
+    """
+    Efficiently insert or update a batch of CVE records in chunks.
+    Returns (new_count, updated_count).
+    """
+    if not cve_records:
+        return 0, 0
+
+    new_count = 0
+    updated_count = 0
+    chunk_size = 500
+
+    for i in range(0, len(cve_records), chunk_size):
+        chunk = cve_records[i:i + chunk_size]
+        ids = [c["cve_id"] for c in chunk]
+        placeholders = ",".join("?" for _ in ids)
+
+        existing_map = {}
+        async with db.execute(f"SELECT cve_id, modified FROM cves WHERE cve_id IN ({placeholders})", ids) as cur:
+            for row in await cur.fetchall():
+                existing_map[row[0]] = row[1]
+
+        to_insert = []
+        to_update = []
+
+        for c in chunk:
+            c_id = c["cve_id"]
+            if c_id not in existing_map:
+                to_insert.append((
+                    c["cve_id"], c["published"], c["modified"],
+                    c["severity"], c["cvss_score"], c["cvss_vector"],
+                    c["description"], c["references"], c["remediation"],
+                    c["cwe"], c["vendor"], c["product"],
+                    c["affected_versions"], c["patch_available"], c["source"]
+                ))
+            elif existing_map[c_id] != c["modified"]:
+                to_update.append((
+                    c["modified"], c["severity"], c["cvss_score"], c["cvss_vector"],
+                    c["description"], c["references"], c["remediation"], c["cwe"],
+                    c["vendor"], c["product"], c["affected_versions"],
+                    c["patch_available"], c["source"],
+                    c["cve_id"]
+                ))
+
+        if to_insert:
+            await db.executemany("""
+                INSERT INTO cves
+                    (cve_id, published, modified, severity, cvss_score, cvss_vector,
+                     description, "references", remediation, cwe, vendor, product,
+                     affected_versions, patch_available, source)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, to_insert)
+            new_count += len(to_insert)
+
+        if to_update:
+            await db.executemany("""
+                UPDATE cves SET
+                    modified=?, severity=?, cvss_score=?, cvss_vector=?,
+                    description=?, "references"=?, remediation=?, cwe=?,
+                    vendor=?, product=?, affected_versions=?, patch_available=?, source=?
+                WHERE cve_id=?
+            """, to_update)
+            updated_count += len(to_update)
+
+    return new_count, updated_count
+
+
 async def get_cves(
     db,
     severity: str = None,
@@ -109,6 +183,12 @@ async def get_cves(
         params.extend([like, like, like, like])
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    # Total count query for accurate frontend pagination
+    count_query = f"SELECT COUNT(*) FROM cves {where}"
+    async with db.execute(count_query, params) as cur:
+        total = (await cur.fetchone())[0]
+
     query = f"""
         SELECT cve_id, published, modified, severity, cvss_score,
                description, remediation, cwe, vendor, product,
@@ -123,7 +203,8 @@ async def get_cves(
     async with db.execute(query, params) as cur:
         rows = await cur.fetchall()
         columns = [d[0] for d in cur.description]
-        return [dict(zip(columns, row)) for row in rows]
+        results = [dict(zip(columns, row)) for row in rows]
+        return results, total
 
 
 async def get_cve_detail(db, cve_id: str):
