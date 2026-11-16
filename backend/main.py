@@ -247,6 +247,15 @@ async def android_history():
     return {"scans": history}
 
 
+@app.get("/api/android/history/{scan_id}")
+async def android_scan_detail(scan_id: int):
+    """Return the full vulnerability list for a specific past scan."""
+    data = await get_scan_report(scan_id)
+    if not data:
+        raise HTTPException(status_code=404, detail=f"Scan #{scan_id} not found")
+    return data
+
+
 @app.post("/api/android/connect")
 async def android_connect(
     host: str = Query(..., description="Device IP address"),
