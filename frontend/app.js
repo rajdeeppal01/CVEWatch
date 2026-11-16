@@ -646,23 +646,63 @@ async function loadScanHistory() {
     }
 
     listEl.innerHTML = scans.map(s => `
-      <div class="history-item">
-        <div class="history-device">📱 ${s.manufacturer || ""} ${s.model || "Unknown"}
-          <span class="history-android"> Android ${s.android_version || "?"}</span>
+      <div class="history-item" onclick="loadHistoryScan(${s.id})" title="Click to view full report">
+        <div class="history-left">
+          <div class="history-device">
+            📱 <strong>${escHtml(s.manufacturer || "Unknown")} ${escHtml(s.model || "")}</strong>
+          </div>
+          <div class="history-sub">
+            Android ${escHtml(s.android_version || "?")} &nbsp;•&nbsp;
+            Patch: ${escHtml(s.security_patch || "unknown")} &nbsp;•&nbsp;
+            Serial: <span class="mono">${escHtml(s.serial || "—")}</span> &nbsp;•&nbsp;
+            ${(s.packages_scanned || 0).toLocaleString()} packages
+          </div>
         </div>
-        <div class="history-patch">Patch: ${s.security_patch || "unknown"}</div>
         <div class="history-vulns">
           ${s.critical_count ? `<span class="history-vuln-pill hv-critical">C: ${s.critical_count}</span>` : ""}
-          ${s.high_count ? `<span class="history-vuln-pill hv-high">H: ${s.high_count}</span>` : ""}
-          <span style="font-size:12px;color:var(--text-muted)">${s.total_vulns} total</span>
+          ${s.high_count     ? `<span class="history-vuln-pill hv-high">H: ${s.high_count}</span>` : ""}
+          ${s.medium_count   ? `<span class="history-vuln-pill hv-medium">M: ${s.medium_count}</span>` : ""}
+          <span class="history-vuln-total">${s.total_vulns} total</span>
         </div>
         <div class="history-time">${new Date(s.scan_time).toLocaleString()}</div>
+        <button class="btn-detail" onclick="event.stopPropagation(); loadHistoryScan(${s.id})">View Report</button>
       </div>
     `).join("");
 
     histEl.style.display = "block";
   } catch (e) {
     // history is non-critical, fail silently
+  }
+}
+
+async function loadHistoryScan(scanId) {
+  try {
+    showToast("Loading historical scan...", "info", 2000);
+    const res = await fetch(`${API}/api/android/history/${scanId}`);
+    if (!res.ok) throw new Error("Scan not found");
+    const report = await res.json();
+
+    // Reconstruct minimal report structure expected by renderScanReport
+    const fullReport = {
+      status: "ok",
+      scan_time: report.scan_time,
+      device: report.device || {},
+      packages_scanned: report.packages_scanned || 0,
+      total_vulnerabilities: (report.vulnerabilities || []).length,
+      severity_summary: report.severity_summary || {},
+      vulnerabilities: report.vulnerabilities || [],
+    };
+
+    currentScanReport  = fullReport;
+    allVulnerabilities = fullReport.vulnerabilities;
+    renderScanReport(fullReport);
+    setDeviceStatus("done", "History Scan");
+    showToast(`Loaded scan #${scanId}: ${fullReport.total_vulnerabilities} CVEs`, "success");
+
+    // Scroll to results
+    document.getElementById("scanResults").scrollIntoView({ behavior: "smooth" });
+  } catch (e) {
+    showToast(`Failed to load scan: ${e.message}`, "error");
   }
 }
 
